@@ -22,7 +22,6 @@ from .worker import CameraResolver, EventWorker, ProcessingPool
 LOG_FORMAT = "[%(asctime)s] [%(levelname)s] (%(threadName)-10s) %(message)s"
 LOG_DATEFMT = "%Y-%m-%d %H:%M:%S"
 WORKDIR_MAX_AGE_SECS = 3600
-DEDUP_PRUNE_INTERVAL_SECS = 3600
 
 
 class TZFormatter(logging.Formatter):
@@ -96,24 +95,6 @@ def _decode_description():
     if not driver:
         return "software"
     return "vaapi (%s, %s)" % (driver, media.HWACCEL_DEVICE)
-
-
-def _prune_dedup(store, config, dry_run=False):
-    """Drop dedup keys nobody can match any more.
-
-    A repeated delivery arrives within seconds, and once an event is older than
-    an episode gap it starts a new episode anyway, so keeping the keys longer
-    only grows the table.
-    """
-    if dry_run:
-        return
-    try:
-        removed = store.prune_dedup(config.episode_gap_secs)
-    except Exception:
-        logging.exception("Cannot prune the dedup table")
-        return
-    if removed:
-        logging.info("Pruned %i old event key(s)", removed)
 
 
 def _install_signal_handlers(stop_event):
@@ -221,7 +202,6 @@ def main(argv=None):
 
     store = EventStore(config.data_folder)
     resolver = CameraResolver(client)
-    _prune_dedup(store, config, args.dry_run)
     try:
         resolver.resolve("")  # trigger the first Camera.List refresh
         _log_cameras(client.cameras())
@@ -259,18 +239,14 @@ def main(argv=None):
     logging.info("Listening on %s%s", config.webhook_listen, config.webhook_path)
 
     try:
-        next_prune = time.time() + DEDUP_PRUNE_INTERVAL_SECS
         while not stop_event.is_set():
             stop_event.wait(1)
-            if time.time() >= next_prune:
-                _prune_dedup(store, config, args.dry_run)
-                next_prune = time.time() + DEDUP_PRUNE_INTERVAL_SECS
     finally:
         logging.info("Stopping")
         httpd.shutdown()
         httpd.server_close()
         # Keep the total below Docker's 10s stop timeout: an interrupted clip is
-        # simply lost (the event was already claimed by dedup).
+        # simply lost.
         worker.join(timeout=4)
         pool.stop()
         notifier.close(timeout=6)

@@ -1,9 +1,7 @@
-"""SQLite state: webhook dedup keys and per-camera episode bookkeeping.
+"""SQLite state: per-camera episode bookkeeping.
 
 Two tables:
 
-* dedup     - one row per seen (camera, event-second). Survives restarts and
-              lets repeated deliveries of the same event be ignored;
 * episodes  - the current episode of a camera: when it started and how many
               photos were sent (for the cooldown and the per-episode cap);
 * camera_gop - the measured key-frame interval of a camera, used to size the
@@ -20,10 +18,6 @@ from dataclasses import dataclass
 from pathlib import Path
 
 SCHEMA = """
-CREATE TABLE IF NOT EXISTS dedup (
-    key          TEXT PRIMARY KEY,
-    processed_at timestamp NOT NULL
-);
 CREATE TABLE IF NOT EXISTS episodes (
     camera       TEXT PRIMARY KEY,
     episode_start real NOT NULL,
@@ -64,8 +58,7 @@ def _now():
 
     SQLite's default datetime adapter is deprecated since Python 3.12, so the
     value is formatted here. `isoformat(sep=" ")` yields exactly the
-    "YYYY-MM-DD HH:MM:SS.ffffff" string the old adapter wrote, so the
-    comparison in prune_dedup() still works on rows written before the change.
+    "YYYY-MM-DD HH:MM:SS.ffffff" string the old adapter wrote.
     """
     return datetime.datetime.now().isoformat(sep=" ")
 
@@ -83,6 +76,10 @@ class EventStore:
             self._conn.execute("PRAGMA journal_mode=WAL")
             self._conn.execute("PRAGMA busy_timeout=5000")
             self._conn.executescript(SCHEMA)
+            # The webhook dedup table is obsolete: repeated deliveries are
+            # absorbed by the episode cooldown. Drop it from older databases;
+            # a fresh database never has it and the statement is a no-op.
+            self._conn.execute("DROP TABLE IF EXISTS dedup")
             # Older databases carried the destination chat and the send-mode
             # bookkeeping; neither is used any more, so drop the columns. A
             # fresh database does not have them and the statements fail quietly.
@@ -92,31 +89,6 @@ class EventStore:
                 except sqlite3.OperationalError:
                     pass
             self._conn.commit()
-
-    # -- dedup ------------------------------------------------------------
-
-    def mark_seen(self, key):
-        """Claim a dedup key atomically.
-
-        Returns True for the first caller and False for every repeat, even
-        when several camera threads process the same event at once.
-        """
-        with self._lock:
-            cur = self._conn.execute(
-                "INSERT OR IGNORE INTO dedup(key, processed_at) VALUES(?,?)",
-                (key, _now()))
-            self._conn.commit()
-            return cur.rowcount > 0
-
-    def prune_dedup(self, keep_secs):
-        """Drop dedup keys older than keep_secs (housekeeping)."""
-        cutoff = (datetime.datetime.now()
-                  - datetime.timedelta(seconds=keep_secs)).isoformat(sep=" ")
-        with self._lock:
-            cur = self._conn.execute("DELETE FROM dedup WHERE processed_at < ?",
-                                     (cutoff,))
-            self._conn.commit()
-            return cur.rowcount
 
     # -- episodes ---------------------------------------------------------
 

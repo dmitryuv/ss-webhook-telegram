@@ -15,7 +15,7 @@ SS Action Rule (one per camera)
 webhook.py   - HTTP receiver, payload parser, auth
       | per-camera queue (one thread per camera: a burst of one camera never delays another)
       v
-episodes + dedup (SQLite)
+episodes (SQLite)
       | one recording window per event
       v
 Recording.List -> Recording.Download -> processing pool: one ffmpeg pass
@@ -196,17 +196,16 @@ NAS registry.
    trimmed and NFC-normalized, case-insensitive fallback). The camera's
    recording server (`ownerDsId`) is what decides whether the recording has to
    be downloaded through a CMS redirect.
-3. **Deduplicate.** The key `"<camera>|<int(event time)>"` is claimed atomically
-   in SQLite, so a repeated delivery of the same event is ignored - even if two
-   threads see it at once.
-4. **Episode.** The service keeps the current episode per camera. A pause longer
-   than `episode_gap_secs` starts a new one.
-5. **Recording window.** The first event of an episode downloads one recording
+3. **Episode.** The service keeps the current episode per camera. A pause longer
+   than `episode_gap_secs` starts a new one. A repeated delivery of the same
+   event joins the current episode and is normally suppressed by
+   `cooldown_secs`.
+4. **Recording window.** The first event of an episode downloads one recording
    window starting at the event; a single ffmpeg pass on the processing pool
    turns it into the photo burst and the clip. Later events send at most
    `subsequent_photos` frames taken by exact time from the recording, never
    faster than `cooldown_secs`.
-6. **Send.** The burst goes as one album, then the clip follows immediately,
+5. **Send.** The burst goes as one album, then the clip follows immediately,
    both through a small send queue with retries, so a slow or stuck upload does
    not block the rest of the pipeline.
 
@@ -231,8 +230,8 @@ The service never assumes the webhook is on time:
 - readiness is decided by wall clock (`event + window + 1s`, where `window` is
   the longer of the clip and the burst), not by the recording index, so a late
   event does not push the material back further;
-- `episode_gap_secs`, `cooldown_secs` and the dedup key all work on
-  `%EVENT_TIME%`, so a late delivery still joins the right episode;
+- `episode_gap_secs` and `cooldown_secs` work on `%EVENT_TIME%`, so a late
+  delivery still joins the right episode;
 - the log splits the lateness into `SS delivery` (station side) and
   `our queue` (our own per-camera queue), so the two are never confused.
 
@@ -592,10 +591,8 @@ What to look for in the log:
 - `unknown chat group 'x', using default 'y'` - the rule body and the config
   disagree on the group name.
 
-State lives in `data_folder/events.db` (SQLite, WAL): `dedup` (seen events),
-`episodes` (current episode per camera) and `camera_gop` (learned key-frame
-interval per camera). Dedup keys older than `episode_gap_secs` are pruned at
-startup and then hourly, so the table does not grow forever.
+State lives in `data_folder/events.db` (SQLite, WAL): `episodes` (current
+episode per camera) and `camera_gop` (learned key-frame interval per camera).
 
 ## Troubleshooting
 
@@ -623,7 +620,7 @@ startup and then hourly, so the table does not grow forever.
 | `ss_webhook_telegram/synology.py` | API client: login, `Camera.List`, `Recording.List/Download` |
 | `ss_webhook_telegram/media.py` | ffmpeg: one pass for mp4/gif + photo frames, duration probe |
 | `ss_webhook_telegram/telegram.py` | send queue, endpoint rotation, retries |
-| `ss_webhook_telegram/store.py` | SQLite: dedup, episodes, learned key-frame interval |
+| `ss_webhook_telegram/store.py` | SQLite: episodes, learned key-frame interval |
 | `ss_webhook_telegram/config.py` | TOML loading and validation |
 | `ss_webhook_telegram/__main__.py` | CLI and lifecycle |
 | `config-sample.toml` | Documented configuration template |

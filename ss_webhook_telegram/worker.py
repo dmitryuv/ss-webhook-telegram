@@ -1,13 +1,12 @@
-"""Event processing: dedup, episodes, and recording-derived photos + clip.
+"""Event processing: episodes, and recording-derived photos + clip.
 
 Flow for one webhook event:
 
 1. resolve the camera by name (Camera.List cache);
-2. dedup on (camera, event-second);
-3. the first event of an episode downloads one recording window and a single
+2. the first event of an episode downloads one recording window and a single
    ffmpeg pass turns it into the photo frames and the clip; later events take a
    few follow-up frames at their own moment, never faster than the cooldown;
-4. the download and the Telegram sends happen in the camera's own thread; the
+3. the download and the Telegram sends happen in the camera's own thread; the
    CPU-heavy ffmpeg pass runs on a small shared pool (see ``processing_threads``)
    because decoding H.265 is CPU bound.
 
@@ -688,11 +687,6 @@ class EventWorker(threading.Thread):
         if t_ev is None:
             t_ev = time.time()
             logging.warning("Event for %r has no parsable time, using now", cam.name)
-
-        key = "%s|%i" % (cam.name, int(t_ev))
-        if not self._dry_run and not self._store.mark_seen(key):
-            logging.info("Event %s already seen; skipping", key)
-            return
 
         delay = time.time() - t_ev
         if delay > 2:
