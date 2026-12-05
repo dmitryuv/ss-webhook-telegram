@@ -271,7 +271,7 @@ def load(path) -> Config:
 
     _warn_unknown(raw, TOP_KEYS, "config")
 
-    tz = str(raw.get("timezone", "Europe/Moscow")).strip()
+    tz = str(raw.get("timezone", "GMT")).strip()
     try:
         ZoneInfo(tz)
     except (ZoneInfoNotFoundError, ValueError):
