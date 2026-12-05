@@ -2,7 +2,7 @@
 # that works on Synology kernels older than 4.x, where iHD cannot initialise -
 # was dropped from the archive long ago. Build it from the upstream release
 # tarball in a throwaway stage so no toolchain lands in the shipped image.
-FROM python:3.13-slim AS vaapi-i965
+FROM python:3.14.10-slim-trixie AS vaapi-i965
 
 ARG I965_VERSION=2.4.1
 ARG I965_SHA1=c998e06f13238c6419bb38ede9a13e453312737b
@@ -21,7 +21,7 @@ RUN curl -fsSL -o /tmp/i965.tar.bz2 \
  && make install DESTDIR=/out
 
 
-FROM python:3.13-slim
+FROM python:3.14.10-slim-trixie
 
 ENV PYTHONUNBUFFERED=1 \
     PYTHONDONTWRITEBYTECODE=1 \
