@@ -98,6 +98,10 @@ single trimmed clip, delivered as ordinary Telegram messages.
   body, using the same key names as the config file.
 - **Named destinations.** The rule body picks a chat group by name; unknown
   names fall back to `default_chat`.
+- **Optional on-demand clip API.** Off by default, the service can also return
+  a clip synchronously for an external caller (`POST <path>/clip` ->
+  `video/mp4`), reusing the same recording window and ffmpeg pass as an episode.
+  See [`docs/on-demand-clip-api.md`](docs/on-demand-clip-api.md).
 
 ## Requirements
 
@@ -438,6 +442,11 @@ The format is **TOML**. Start from `config-sample.toml`.
 | `path` | `/webhook` | URL path the Action Rule posts to |
 | `auth.user`, `auth.password` | - | Optional Basic auth (`[webhook.auth]` table); when present, the rule must send the same credentials |
 
+### `[media]` - optional on-demand clip API
+
+Off by default. When enabled, `POST <path>/clip` returns a clip for a camera and
+a start time. See [`docs/on-demand-clip-api.md`](docs/on-demand-clip-api.md).
+
 ### `[telegram]`
 
 | Key | Default | Meaning |
@@ -616,6 +625,7 @@ episode per camera) and `camera_gop` (learned key-frame interval per camera).
 | File | Responsibility |
 |---|---|
 | `ss_webhook_telegram/webhook.py` | HTTP receiver, Basic auth, payload parsing |
+| `ss_webhook_telegram/capture.py` | on-demand clip API (`POST <path>/clip`), optional |
 | `ss_webhook_telegram/worker.py` | episodes, per-camera queues, recording window, processing pool |
 | `ss_webhook_telegram/synology.py` | API client: login, `Camera.List`, `Recording.List/Download` |
 | `ss_webhook_telegram/media.py` | ffmpeg: one pass for mp4/gif + photo frames, duration probe |
@@ -624,6 +634,7 @@ episode per camera) and `camera_gop` (learned key-frame interval per camera).
 | `ss_webhook_telegram/config.py` | TOML loading and validation |
 | `ss_webhook_telegram/__main__.py` | CLI and lifecycle |
 | `config-sample.toml` | Documented configuration template |
+| `docs/on-demand-clip-api.md` | On-demand clip API reference (optional module) |
 | `Dockerfile`, `build.sh` | Container image and an amd64 build helper |
 
 ## Security notes

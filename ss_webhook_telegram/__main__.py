@@ -12,7 +12,7 @@ from datetime import datetime
 from pathlib import Path
 from zoneinfo import ZoneInfo
 
-from . import media, telegram, webhook
+from . import capture, media, telegram, webhook
 from . import __version__
 from .config import ConfigError, load
 from .store import EventStore
@@ -140,6 +140,12 @@ def _log_config(config):
     logging.info("Webhook: listen=%s path=%s auth=%s",
                  config.webhook_listen, config.webhook_path,
                  "on" if config.webhook_auth else "off")
+    logging.info("Media API: %s listen=%s%s auth=%s max=%gs wait=%gs slots=%i",
+                 "on" if config.media.enabled else "off",
+                 config.webhook_listen, config.media.clip_path,
+                 "on" if config.media.auth else "off",
+                 config.media.max_clip_secs, config.media.wait_timeout_secs,
+                 config.media.concurrency)
     logging.info("Chats: %s (default=%s)", ", ".join(sorted(config.chats)),
                  config.default_chat)
 
@@ -218,9 +224,10 @@ def main(argv=None):
 
     worker = EventWorker(config, client, store, notifier, resolver, pool,
                          event_queue, stop_event, dry_run=args.dry_run)
+    clip_service = capture.ClipService(config, worker, resolver)
 
     try:
-        httpd = webhook.serve(config, event_queue.put)
+        httpd = webhook.serve(config, event_queue.put, clip_service.handle)
     except (OSError, ValueError) as e:
         logging.error("Cannot start the webhook server on %s: %s",
                       config.webhook_listen, e)

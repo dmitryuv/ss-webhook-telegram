@@ -59,6 +59,11 @@ MAX_SEGMENTS = 3
 # just-closed one shows up a little later; wait for it before cutting short.
 SEAM_WAIT_SECS = 2.0
 MAX_SEAM_WAITS = 3
+# How far a chunk's stop may trail "now" and still count as a recording in
+# progress: a just-closed chunk whose successor is not in the index yet. Beyond
+# this, a camera that shows no live chunk is simply not recording, so a window
+# with no material at or after it returns no_material instead of waiting.
+INDEX_LAG_SECS = 6.0
 # A fragment pays a tail padding (measured 0.92..1.40 s), and the requested
 # window may start up to a second before the event.
 FRAGMENT_PAD_SECS = 1.0
@@ -119,6 +124,7 @@ class CameraResolver:
         self._lock = threading.Lock()
         self._by_name = {}
         self._fold = {}
+        self._by_id = {}
         self._generation = 0
 
     @property
@@ -127,9 +133,10 @@ class CameraResolver:
         return self._generation
 
     def _refresh(self):
-        """Read Camera.List and return (by_name, casefolded) maps."""
+        """Read Camera.List and return (by_name, casefolded, by_id) maps."""
         by_name = {}
         fold = {}
+        by_id = {}
         for info in self._client.cameras():
             name = _norm(info.get("name"))
             if not name:
@@ -148,7 +155,28 @@ class CameraResolver:
             cam = CameraInfo(cam_id, name, ds_id, 2 if ds_id > 0 else 0)
             by_name[name] = cam
             fold.setdefault(name.casefold(), cam)
-        return by_name, fold
+            by_id.setdefault(cam_id, cam)
+        return by_name, fold, by_id
+
+    def _install(self, by_name, fold, by_id):
+        """Swap in a freshly read Camera.List (bumps `generation`)."""
+        with self._lock:
+            self._by_name = by_name
+            self._fold = fold
+            self._by_id = by_id
+            self._generation += 1
+
+    def _reload(self):
+        """Refresh Camera.List, returning None when it cannot be read."""
+        try:
+            by_name, fold, by_id = self._refresh()
+        except SynologyError as e:
+            logging.warning("Cannot refresh the camera list: %s", e)
+            return None
+        # Camera.List is a network call: do it outside the lock so a miss for
+        # one camera does not freeze the others.
+        self._install(by_name, fold, by_id)
+        return by_name, fold, by_id
 
     def resolve(self, name):
         key = _norm(name)
@@ -156,18 +184,31 @@ class CameraResolver:
             cam = self._by_name.get(key) or self._fold.get(key.casefold())
         if cam is not None:
             return cam
-        # Camera.List is a network call: do it outside the lock so a miss for
-        # one camera does not freeze the others.
+        fresh = self._reload()
+        if fresh is None:
+            return None
+        by_name, fold, _by_id = fresh
+        return by_name.get(key) or fold.get(key.casefold())
+
+    def resolve_id(self, cam_id):
+        """`CameraInfo` by the integer id from Camera.List, or None.
+
+        The id is the stable key (it survives a rename), so this is the
+        preferred lookup for the on-demand API; a miss re-reads the list like
+        :meth:`resolve` does for a name.
+        """
         try:
-            by_name, fold = self._refresh()
-        except SynologyError as e:
-            logging.warning("Cannot refresh the camera list: %s", e)
+            cam_id = int(cam_id)
+        except (TypeError, ValueError):
             return None
         with self._lock:
-            self._by_name = by_name
-            self._fold = fold
-            self._generation += 1
-        return by_name.get(key) or fold.get(key.casefold())
+            cam = self._by_id.get(cam_id)
+        if cam is not None:
+            return cam
+        fresh = self._reload()
+        if fresh is None:
+            return None
+        return fresh[2].get(cam_id)
 
 
 # -- recording source ------------------------------------------------------
@@ -508,6 +549,28 @@ class PlanGap:
     next_start: float | None
 
 
+@dataclass(frozen=True)
+class Capture:
+    """The result of a download: the pieces to cut, or why there are none.
+
+    `reason` is one of ok / no_material / timeout / stopped / error, so a caller
+    can map a failure to an HTTP status instead of treating every None the same.
+    """
+
+    fragment: dict | None
+    reason: str
+
+
+@dataclass(frozen=True)
+class ClipResult:
+    """A produced on-demand clip: the file, and how long it actually is."""
+
+    path: str | None
+    reason: str
+    requested_secs: float
+    actual_secs: float
+
+
 class _SnapshotGap(Exception):
     """No recording covers the second, so no frame can ever appear."""
 
@@ -768,10 +831,11 @@ class EventWorker(threading.Thread):
                 logging.warning("%s: event %s is %.0fs old, skipping the photo burst",
                                 cam.name, self._stamp(t_ev), time.time() - t_ev)
             window = settings.window_end(with_frames=send_frames)
-            fragment = self._download_segments(cam, t_ev, window, "ep", settings)
-            if fragment is None:
+            capture = self._download_segments(cam, t_ev, window, "ep", settings)
+            if capture.fragment is None:
                 return
 
+            fragment = capture.fragment
             parts = [part["path"] for part in fragment["segments"]]
             # The key-frame interval only sizes the *next* follow-up window, so
             # it is measured in the background, in parallel with the clip pass
@@ -970,9 +1034,10 @@ class EventWorker(threading.Thread):
         """Camera key frames from a tiny recording window (no clip to share)."""
         gop = self._store.gop(cam.name, DEFAULT_GOP_SECS)
         window = (count - 1) * gop + 1.0
-        fragment = self._download_segments(cam, t_ev, window, "fu", settings)
-        if fragment is None:
+        capture = self._download_segments(cam, t_ev, window, "fu", settings)
+        if capture.fragment is None:
             return 0
+        fragment = capture.fragment
         # A photo window is at most a couple of seconds, so the event is in the
         # first chunk even when the window crosses a seam: the key frame at or
         # before the event is all a follow-up needs.
@@ -1016,9 +1081,9 @@ class EventWorker(threading.Thread):
     def _tag(self, cam, t_ev, kind):
         return "cam%i_%s%i" % (cam.id, kind, int(t_ev))
 
-    def _process_clip(self, cam, settings, fragment, send_frames):
+    def _process_clip(self, cam, settings, fragment, send_frames, *, tag=None):
         """Run the single decode pass; return (clip_path, frame_paths)."""
-        tag = self._tag(cam, fragment["episode_start"], "ep")
+        tag = tag or self._tag(cam, fragment["episode_start"], "ep")
         suffix = ".gif" if settings.video_format == "gif" else "_clip.mp4"
         clip_path = str(self._workdir / (tag + suffix))
         pattern = str(self._workdir / (tag + "_%02d.jpg")) if send_frames else None
@@ -1039,6 +1104,36 @@ class EventWorker(threading.Thread):
         frame_paths = [str(p) for p in sorted(self._workdir.glob(tag + "_*.jpg"))]
         self._log_clip(cam, settings, fragment, frame_paths)
         return clip_path, frame_paths
+
+    def capture_clip(self, cam, t_ev, settings, *, tag=None, deadline=None):
+        """Produce one on-demand clip starting at `t_ev`; no episode state.
+
+        Reuses the event pipeline (plan -> download -> one ffmpeg pass) but
+        touches neither the store nor the per-camera channels: a manual request
+        must not eat the cooldown of real events or wait in their queue. `tag`
+        names the files (unique per request, so parallel requests cannot
+        overwrite each other); `deadline` (epoch seconds) bounds the wait.
+        """
+        window = settings.window_end(with_frames=False)
+        capture = self._download_segments(cam, t_ev, window, "ep", settings,
+                                          tag=tag, deadline=deadline,
+                                          fail_fast=True)
+        if capture.fragment is None:
+            return ClipResult(None, capture.reason, window, 0.0)
+        parts = [part["path"] for part in capture.fragment["segments"]]
+        try:
+            path, _frames = self._process_clip(cam, settings, capture.fragment,
+                                               send_frames=False, tag=tag)
+            return ClipResult(path, "ok", window, capture.fragment["fragment"])
+        except media.MediaError:
+            if tag:
+                # Remove our own output; never the event path's files.
+                self._unlink_parts(sorted(self._workdir.glob(tag + "*")))
+            raise
+        finally:
+            # _process_clip leaves the fragments alone (the event path deletes
+            # them in _run_episode); a manual request must clean up its own.
+            self._unlink_parts(parts)
 
     def _run_ffmpeg(self, args, cam, t_ev):
         future = self._pool.submit(media.convert, args)
@@ -1103,11 +1198,66 @@ class EventWorker(threading.Thread):
 
         threading.Thread(target=run, name="gop-%s" % cam.id, daemon=True).start()
 
-    def _wait(self, secs):
-        """Sleep up to `secs`, honouring shutdown. True when we were stopped."""
-        if secs <= 0:
-            return self._stop.is_set()
-        return self._stop.wait(min(secs, 30.0))
+    def _wait(self, secs, deadline=None):
+        """Sleep up to `secs` (never past `deadline`), honouring shutdown.
+
+        Returns True when the caller must abort: the service is stopping or the
+        request `deadline` has passed. A plain wait with no deadline keeps the
+        old event-path behaviour, but steps in 30 s slices instead of truncating
+        a longer wait to 30 s (which used to look like "the material is ready"
+        for a clip longer than that).
+        """
+        end = time.time() + secs
+        if deadline is not None:
+            end = min(end, deadline)
+        # With a deadline, poll at least once a second so the abort is noticed
+        # promptly; without one, a single slice is enough.
+        poll = 1.0 if deadline is not None else 30.0
+        while True:
+            now = time.time()
+            if self._stop.is_set():
+                return True
+            if deadline is not None and now >= deadline:
+                return True
+            if now >= end:
+                return False
+            self._stop.wait(min(end - now, poll))
+
+    def _abort_reason(self):
+        return "stopped" if self._stop.is_set() else "timeout"
+
+    def _recording_now(self, cam, source, memo):
+        """True when the camera is writing a recording at this moment.
+
+        A live chunk (flagged `recording`, or not yet `complete`) means the
+        index may still be behind the writer, so material for a fresh window can
+        appear after a moment. A chunk that closed a heartbeat ago counts too:
+        the next one may simply not be listed yet.
+        """
+        page, _total = self._client.list_recordings(
+            cam.id, cam.src_type, cam.ds_id, source=source, offset=0, memo=memo)
+        if not page:
+            return False
+        newest = page[0]
+        if newest.recording or not newest.complete:
+            return True
+        return time.time() - newest.stop_time <= INDEX_LAG_SECS
+
+    def _has_material(self, cam, t_ev, window, source):
+        """True when the window has, or may still get, any recording.
+
+        A pre-check for the on-demand path: if the planner already sees nothing
+        at or after the start and no recording is in progress, the material does
+        not exist. A transient index error is reported as "has material" so the
+        normal loop retries it instead.
+        """
+        try:
+            plan = self.plan_window(cam, t_ev, window, memo={},
+                                    allow_seam_wait=False, source=source)
+        except SynologyError as e:
+            logging.warning("%s: cannot list recordings: %s", cam.name, e)
+            return True
+        return not (isinstance(plan, PlanGap) and not plan.segments)
 
     def plan_window(self, cam, t_ev, window, *, memo=None, allow_seam_wait=True,
                     source=SOURCE_MAIN):
@@ -1131,9 +1281,16 @@ class EventWorker(threading.Thread):
                 nxt = self._client.find_record_after(
                     cam.id, cam.src_type, cam.ds_id, t, source=source, memo=memo)
                 if nxt is None:
-                    # The index has not caught up with a chunk that is being
-                    # written right now.
-                    return PlanWait(1.0)
+                    # Nothing covers `t` and nothing starts after it: either a
+                    # chunk being written right now that the index has not
+                    # caught up with yet, or a genuine absence of material. Wait
+                    # only when the window still reaches the present and the
+                    # camera is recording at this moment; otherwise the material
+                    # does not exist and must not be retried.
+                    if (t + remaining > time.time()
+                            and self._recording_now(cam, source, memo)):
+                        return PlanWait(1.0)
+                    return PlanGap(tuple(segments), t, None)
                 hole = nxt.start_time - t
                 if hole > SEAM_TOLERANCE_SECS:
                     return PlanGap(tuple(segments), t, nxt.start_time)
@@ -1179,7 +1336,8 @@ class EventWorker(threading.Thread):
                             "(%.1fs short)", cam.name, MAX_SEGMENTS, remaining)
         return segments
 
-    def _download_segments(self, cam, t_ev, window, kind, settings):
+    def _download_segments(self, cam, t_ev, window, kind, settings, *,
+                           tag=None, deadline=None, fail_fast=False):
         """Download [event, event + window], stitching chunks at a seam.
 
         Nothing before the event is used: the burst starts at
@@ -1189,23 +1347,36 @@ class EventWorker(threading.Thread):
         chunks, downloads them and verifies every fragment: the API snaps the
         start back to the previous key frame, so the measured duration reveals
         how far before the requested offset the fragment began (``snap``).
-        Returns a dict of pieces to cut, or None on stop / a persistent failure.
+        Returns a :class:`Capture` with the pieces to cut, or with the reason
+        there are none (no material / timeout / stopped / error). `tag` names
+        the intermediate files (unique per on-demand request); `deadline` (epoch
+        seconds) bounds the whole wait, for the on-demand path; `fail_fast` (the
+        on-demand path) checks once, before the wait, whether the window has any
+        material at all and returns no_material at once if it does not - the
+        wait for the window to be ready is kept either way, so the fragment is
+        fetched in full instead of being retried short.
         """
+        source = self._sources.source_for(cam, settings)
+        if fail_fast and not self._has_material(cam, t_ev, window, source):
+            logging.warning("%s: no recording at %s; nothing to cut",
+                            cam.name, self._stamp(t_ev))
+            return Capture(None, "no_material")
+
         ready_at = t_ev + window + VIDEO_READY_BUFFER_SECS
         now = time.time()
         if now < ready_at:
             logging.info("%s: waiting %.1fs for the recording (%s)",
                          cam.name, ready_at - now, self._stamp(ready_at))
-            if self._wait(ready_at - now):
-                return None
+            if self._wait(ready_at - now, deadline):
+                return Capture(None, self._abort_reason())
 
         attempts = MAX_ATTEMPTS[kind]
         retry_secs = RETRY_DEFAULT_SECS[kind]
-        source = self._sources.source_for(cam, settings)
         seam_waits = 0
+        saw_error = False
         for attempt in range(1, attempts + 1):
             if self._stop.is_set():
-                return None
+                return Capture(None, "stopped")
             # One memo per pass: find_record_at/find_record_after share the
             # first page, and a retry always sees a fresh index.
             memo = {}
@@ -1215,15 +1386,16 @@ class EventWorker(threading.Thread):
                     allow_seam_wait=seam_waits < MAX_SEAM_WAITS)
             except SynologyError as e:
                 logging.warning("%s: cannot list recordings: %s", cam.name, e)
-                if self._wait(retry_secs):
-                    return None
+                saw_error = True
+                if self._wait(retry_secs, deadline):
+                    return Capture(None, self._abort_reason())
                 continue
 
             if isinstance(plan, PlanWait):
                 if plan.seam:
                     seam_waits += 1
-                if self._wait(plan.delay):
-                    return None
+                if self._wait(plan.delay, deadline):
+                    return Capture(None, self._abort_reason())
                 continue
 
             if isinstance(plan, PlanGap):
@@ -1232,45 +1404,50 @@ class EventWorker(threading.Thread):
                         "%s: no recording at %s, next chunk starts %s; "
                         "nothing to cut", cam.name, self._stamp(plan.at),
                         self._stamp(plan.next_start) if plan.next_start else "later")
-                    return None
+                    return Capture(None, "no_material")
                 logging.warning(
                     "%s: recording gap at %s (%.0fs, next chunk starts %s); "
                     "cutting what exists", cam.name, self._stamp(plan.at),
                     (plan.next_start - plan.at) if plan.next_start else 0.0,
                     self._stamp(plan.next_start) if plan.next_start else "later")
                 result = self._download_plan(cam, t_ev, plan.segments, kind,
-                                             attempt, attempts)
-                return result if isinstance(result, dict) else None
+                                             attempt, attempts, tag=tag)
+                if isinstance(result, dict):
+                    return Capture(result, "ok")
+                return Capture(None, "error")
 
             if not plan:
-                if self._wait(retry_secs):
-                    return None
+                if self._wait(retry_secs, deadline):
+                    return Capture(None, self._abort_reason())
                 continue
 
-            result = self._download_plan(cam, t_ev, plan, kind, attempt, attempts)
+            result = self._download_plan(cam, t_ev, plan, kind, attempt,
+                                         attempts, tag=tag)
             if isinstance(result, dict):
-                return result
+                return Capture(result, "ok")
             if isinstance(result, PlanWait):
-                if self._wait(result.delay):
-                    return None
+                if self._wait(result.delay, deadline):
+                    return Capture(None, self._abort_reason())
                 continue
-            if self._wait(retry_secs):
-                return None
+            saw_error = True
+            if self._wait(retry_secs, deadline):
+                return Capture(None, self._abort_reason())
 
         logging.error("%s: giving up on the recording after %i attempts",
                       cam.name, attempts)
         # The chosen stream may have stopped being written: re-evaluate it on
         # the next event instead of retrying the same list for ever.
         self._sources.invalidate(cam)
-        return None
+        return Capture(None, "error" if saw_error else "timeout")
 
-    def _download_plan(self, cam, t_ev, segments, kind, attempt, attempts):
+    def _download_plan(self, cam, t_ev, segments, kind, attempt, attempts, *,
+                       tag=None):
         """Download and verify the planned chunks.
 
         Returns the result dict, ``PlanWait`` when a fragment is shorter than
         requested (the rest may still be written), or None on a download error.
         """
-        tag = self._tag(cam, t_ev, kind)
+        tag = tag or self._tag(cam, t_ev, kind)
         parts = []
         current = None
         snap = 0.0

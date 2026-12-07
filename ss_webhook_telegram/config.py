@@ -26,7 +26,7 @@ class ConfigError(Exception):
 TOP_KEYS = {
     "data_folder", "ffmpeg_working_folder", "timezone", "log_level",
     "processing_threads", "ffmpeg_hwaccel",
-    "synology", "webhook", "telegram", "defaults", "chats",
+    "synology", "webhook", "media", "telegram", "defaults", "chats",
 }
 # Table [defaults]: merged into every event and overridable via the payload
 # "config" object using the same key names.
@@ -41,6 +41,8 @@ DEFAULTS_KEYS = {
 SYNOLOGY_KEYS = {"base_api_url", "user", "password", "verify_ssl",
                  "timeout_connect", "timeout_read"}
 WEBHOOK_KEYS = {"listen", "path", "auth"}
+MEDIA_KEYS = {"enabled", "path", "wait_timeout_secs", "concurrency",
+              "max_clip_secs", "auth"}
 AUTH_KEYS = {"user", "password"}
 TELEGRAM_KEYS = {"base_url", "proxy", "connect_timeout", "read_timeout",
                  "send_attempts", "retry_backoff_secs", "default_chat"}
@@ -65,6 +67,19 @@ class WebhookAuth:
 
 
 @dataclass(frozen=True)
+class MediaConfig:
+    """On-demand clip API (``POST <path>/clip``); off unless enabled."""
+
+    enabled: bool
+    path: str
+    clip_path: str
+    wait_timeout_secs: float
+    concurrency: int
+    max_clip_secs: float
+    auth: WebhookAuth | None
+
+
+@dataclass(frozen=True)
 class Config:
     # paths / general
     data_folder: str
@@ -84,6 +99,8 @@ class Config:
     webhook_listen: str
     webhook_path: str
     webhook_auth: WebhookAuth | None
+    # on-demand clip API
+    media: MediaConfig
     # telegram
     tele_base_urls: tuple[str, ...]
     proxy: str | None
@@ -226,15 +243,51 @@ def _webhook(raw):
     path = _required_string(raw.get("path", "/webhook"), "webhook.path")
     if not path.startswith("/"):
         path = "/" + path
-    auth = None
-    if raw.get("auth") is not None:
-        auth_raw = _table(raw["auth"], "webhook.auth")
-        _warn_unknown(auth_raw, AUTH_KEYS, "webhook.auth")
-        auth = WebhookAuth(
-            user=_required_string(auth_raw.get("user"), "webhook.auth.user"),
-            password=_required_string(auth_raw.get("password"), "webhook.auth.password"),
-        )
+    auth = _auth(raw.get("auth"), "webhook.auth")
     return listen, path, auth
+
+
+def _auth(raw, where):
+    if raw is None:
+        return None
+    raw = _table(raw, where)
+    _warn_unknown(raw, AUTH_KEYS, where)
+    return WebhookAuth(
+        user=_required_string(raw.get("user"), where + ".user"),
+        password=_required_string(raw.get("password"), where + ".password"),
+    )
+
+
+def _media(raw, webhook_path):
+    """The ``[media]`` section: the on-demand clip API. Off by default."""
+    raw = _table(raw or {}, "media")
+    _warn_unknown(raw, MEDIA_KEYS, "media")
+    enabled = _boolean(raw.get("enabled"), "media.enabled", False)
+    path = _required_string(raw.get("path", "/media"), "media.path")
+    if not path.startswith("/"):
+        path = "/" + path
+    path = path.rstrip("/") or "/"
+    clip_path = path.rstrip("/") + "/clip"
+    if path in (webhook_path, clip_path) or clip_path == webhook_path:
+        raise ConfigError("media.path %r collides with webhook.path %r"
+                          % (path, webhook_path))
+    auth = _auth(raw.get("auth"), "media.auth")
+    if enabled and auth is None:
+        logging.warning("media.enabled is true but [media.auth] is not set: the "
+                        "clip endpoint runs ffmpeg and is open to anyone who can "
+                        "reach the listener")
+    return MediaConfig(
+        enabled=enabled,
+        path=path,
+        clip_path=clip_path,
+        wait_timeout_secs=_number(raw.get("wait_timeout_secs"),
+                                  "media.wait_timeout_secs", 30, minimum=0),
+        concurrency=_integer(raw.get("concurrency"), "media.concurrency",
+                             2, positive=True),
+        max_clip_secs=_number(raw.get("max_clip_secs"), "media.max_clip_secs",
+                              60, positive=True),
+        auth=auth,
+    )
 
 
 def _chats(raw):
@@ -315,6 +368,7 @@ def load(path) -> Config:
         tele_base_urls = tuple(urls)
 
     listen, wh_path, auth = _webhook(raw.get("webhook"))
+    media = _media(raw.get("media"), wh_path)
     chats = _chats(raw.get("chats"))
 
     default_chat = str(telegram.get("default_chat") or "default").strip()
@@ -354,6 +408,7 @@ def load(path) -> Config:
         webhook_listen=listen,
         webhook_path=wh_path,
         webhook_auth=auth,
+        media=media,
         tele_base_urls=tele_base_urls,
         proxy=telegram.get("proxy") or None,
         tele_connect_timeout=_number(telegram.get("connect_timeout"),

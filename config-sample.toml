@@ -35,6 +35,21 @@ path = "/webhook"
 # user = "ss"
 # password = "CHANGE_ME"
 
+# ------------------------------------------------ on-demand clip API
+# Synchronous API for the Telegram bot: POST JSON {camera_id|camera, timestamp,
+# config} and get the ready clip as the response body. The event path above is
+# untouched. Off by default; the clip endpoint runs ffmpeg, so protect it with
+# [media.auth] when it is enabled.
+[media]
+enabled = false              # enable the on-demand clip API
+path = "/media"              # real endpoint: POST /media/clip, GET /media (health)
+wait_timeout_secs = 30       # extra budget on top of the window's ready moment
+concurrency = 2              # simultaneous manual requests (503 above that)
+max_clip_secs = 60           # upper bound for config.video_max_length_secs
+# [media.auth]
+# user = "bot"
+# password = "CHANGE_ME"
+
 # ------------------------------------------------------------- telegram
 [telegram]
 # One URL, or several comma-separated. A failed send retries through the next
